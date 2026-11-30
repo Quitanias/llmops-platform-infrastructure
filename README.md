@@ -2,13 +2,13 @@
 
 This repository implements a **Virtual Site Reliability Engineer (SRE)** and **AIOps Platform**. It connects an LLM agent (Llama 3.3 via Groq) directly to a simulated observability stack (Prometheus and Loki) and a local Vector Database (PostgreSQL with `pgvector`) containing SRE runbooks.
 
-The agent diagnoses infrastructure anomalies dynamically by executing tools to inspect logs and metrics, correlating the issues with the internal knowledge base to suggest mitigations or apply fixes.
+The agent diagnoses infrastructure anomalies by executing tools to inspect logs and metrics, correlating the findings with the internal knowledge base and proposing a mitigation. Every tool is read-only: the agent can observe and recommend, never change the system (see `docs/adr/0004-agent-tools-are-read-only-by-design.md`).
 
 ---
 
 ## 🏗️ Architecture & Component Stack
 
-1. **AI SRE Agent (FastAPI)**: Serves as the brain, executing tool definitions (`query_prometheus_metrics`, `query_loki_logs`, `search_sre_manual`) and reasoning about incidents using Llama 3.3.
+1. **AI SRE Agent (FastAPI)**: Serves as the brain, with five read-only tools — `query_prometheus_metrics`, `query_loki_logs`, `search_sre_manual`, `query_git_history`, `query_aws_health` — and reasons about incidents using Llama 3.3.
 2. **Vector DB (PostgreSQL + pgvector)**: Stores vectorized SRE manuals and runbooks. Uses local `sentence-transformers` for embedding generation.
 3. **Observability Stack**:
    - **Prometheus**: Collects resource metrics.
@@ -109,10 +109,10 @@ curl -X POST "http://localhost:8000/ask" \
 ```
 
 #### What happens under the hood?
-1. The LLM receives the question and triggers `query_prometheus_metrics` and `query_loki_logs`.
-2. It extracts the OOMKilled events and CPU metrics.
-3. It triggers `search_sre_manual` to locate the runbook matching this scenario.
-4. It compiles a complete, structured diagnosis mapping logs to the dashboard metrics and proposing mitigation steps.
+1. The model receives the question with the tool schemas attached.
+2. It decides which tools to call. In one round it can request several at once — typically `query_prometheus_metrics` and `query_loki_logs`, then `search_sre_manual` when it needs the runbook.
+3. Each tool runs locally against Prometheus, Loki or pgvector, and its output is appended to the conversation as a tool message.
+4. The model writes the diagnosis from those results. The loop is deliberately one round deep: it cannot chain a second query, which keeps latency and cost bounded (and is recorded as a limitation in ADR 0001).
 
 ---
 
@@ -120,8 +120,39 @@ curl -X POST "http://localhost:8000/ask" \
 
 - `app/main.py`: Main FastAPI application, system prompts, and tool handlers.
 - `mock_generator.py`: Generates the CPU metrics and pushes log streams to Loki.
-- `mock_runbook.txt`: The text file containing SRE instructions for vector DB ingestion.
+- `docs/*.md`: The SRE runbooks and manuals that `make seed` ingests into the vector store.
 - `grafana/`: Auto-provisioning configs for data sources and dashboards.
 - `prometheus.yml`: Config file targeting the mock-generator exporter.
+- `k8s/k8s-platform-manifests.yaml`: Reference Kubernetes deployment (Deployment, Service, HPA, PDB).
+- `terraform/`: the AWS-side variant — VPC, subnets, IAM roles, an RDS `pgvector` instance and an ECS Fargate service behind an ALB (the Kubernetes manifest is the EKS counterpart, not something this Terraform creates).
+- `docs/adr/`: Architecture decisions and the trade-offs behind them.
 - `Dockerfile` & `docker-compose.yml`: Containerization and service orchestration.
 - `Makefile`: Convenient commands for local development lifecycle.
+
+---
+
+## ☸️ Kubernetes Deployment (reference manifest)
+
+`k8s/k8s-platform-manifests.yaml` is the deployment shape the application was designed for, not a
+copy of the local compose file:
+
+- **Two replicas with pod anti-affinity** and `maxUnavailable: 0`, so a rolling update never takes
+  the API below its two replicas.
+- **Startup probe with a 5-minute budget** because the embedding model is loaded at boot; a generic
+  10-second readiness probe would restart the pod mid-download.
+- **HPA on memory** (80% utilisation), since the model is the dominant consumer.
+- **PodDisruptionBudget `minAvailable: 1`** so a node drain cannot evict both replicas.
+- **Restricted security context**: non-root uid 10001 (the image's `agent_user`), read-only root
+  filesystem, all capabilities dropped, `seccompProfile: RuntimeDefault`, and no service account
+  token mounted. The only writable paths are the embedding cache and `/tmp`, both `emptyDir`.
+- **Explicit image tag** (`:1.0.0`) rather than `:latest`, so a rollback is a tag change.
+
+The image reference and the database hostname are placeholders; replace them with the ECR
+repository you publish to and the endpoint from `terraform/output.tf`.
+
+
+---
+
+## 📄 License
+
+MIT — see [LICENSE](LICENSE).

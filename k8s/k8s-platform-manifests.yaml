@@ -65,6 +65,27 @@ spec:
       labels:
         app: internal-sre-agent
     spec:
+      # Uma imagem com tag explícita é o que permite rollback. `latest` faz o
+      # cluster escolher a versão por si, e o estado do cluster deixa de ser
+      # reproduzível a partir do git.
+      revisionHistoryLimit: 3
+
+      # O agente só fala com a API do Kubernetes para ler o próprio estado? Não.
+      # Nada neste workload usa a API, portanto não há razão para montar o token
+      # do service account em todos os pods.
+      automountServiceAccountToken: false
+
+      # Nível de pod: o container da imagem já corre como `agent_user` (uid 10001,
+      # ver Dockerfile). Declarar aqui impede que um pod com outra imagem, ou uma
+      # alteração futura, corra como root sem ninguém notar.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+
       # BOAS PRÁTICAS DE IA: Garante que os containers não rodem na mesma máquina física se houver falha de hardware
       affinity:
         podAntiAffinity:
@@ -79,12 +100,26 @@ spec:
                 - internal-sre-agent
       containers:
       - name: api-agent-container
-        image: sua-conta-ecr.dkr.ecr.us-east-1.amazonaws.com/llmops-rag-api:latest
+        # Tag imutável por release. O pipeline publica `:<git-sha>` e a release
+        # aponta para ele; `:latest` só faz sentido em ambiente de demonstração
+        # local, nunca num manifesto que se aplica com `kubectl apply`.
+        image: sua-conta-ecr.dkr.ecr.us-east-1.amazonaws.com/llmops-rag-api:1.0.0
         
         # BOAS PRÁTICAS PARA IMAGENS GRANDES (ML/Python Workloads):
         # Se a imagem tiver gigabytes devido às dependências de Data Science, o cluster não deve
         # baixar a imagem de rede a cada restart interno se ela já estiver armazenada no Node físico.
         imagePullPolicy: IfNotPresent
+
+        # Nível de container: o processo corre sem privilégios, sem poder escalar
+        # e com o sistema de ficheiros raiz só de leitura. Tudo o que a aplicação
+        # escreve em runtime está montado explicitamente em `volumeMounts`.
+        securityContext:
+          allowPrivilegeEscalation: false
+          privileged: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+              - ALL
 
         ports:
         - containerPort: 8000
@@ -115,6 +150,19 @@ spec:
               name: agent-secrets
               key: GROQ_API_KEY
 
+        # Com a raiz só de leitura, o Python não pode escrever __pycache__.
+        # Em vez de deixar o interpretador tentar e falhar em silêncio, desliga-se.
+        - name: PYTHONDONTWRITEBYTECODE
+          value: "1"
+
+        # Só estes dois caminhos são escrevíveis: a cache do modelo de embeddings
+        # (HF_HOME=/app/.cache, definido no Dockerfile) e /tmp.
+        volumeMounts:
+        - name: hf-cache
+          mountPath: /app/.cache
+        - name: tmp
+          mountPath: /tmp
+
         # ==============================================================================
         # PROBES: Tratamento de COLD START na inicialização do Modelo de IA
         # ==============================================================================
@@ -144,6 +192,17 @@ spec:
           initialDelaySeconds: 5
           periodSeconds: 10
           timeoutSeconds: 3
+
+      # Volumes efémeros que substituem a escrita no sistema de ficheiros da imagem.
+      # O cache do modelo pode ser descarregado outra vez se o pod for recriado —
+      # é exactamente o compromisso que o readOnlyRootFilesystem obriga a assumir.
+      volumes:
+      - name: hf-cache
+        emptyDir: {}
+      - name: tmp
+        emptyDir:
+          medium: Memory
+          sizeLimit: 64Mi
 
 ---
 # ==============================================================================
@@ -193,3 +252,22 @@ spec:
       target:
         type: Utilization
         averageUtilization: 80
+---
+# ==============================================================================
+# 6. POD DISRUPTION BUDGET: o HPA pode escalar, mas o cluster não pode esvaziar
+#    o Deployment durante um drain ou upgrade de nó.
+# ==============================================================================
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: internal-sre-agent-pdb
+  namespace: llmops-platform
+spec:
+  # Com 2 réplicas e minAvailable 1, uma perturbação voluntária pode tirar no
+  # máximo um pod — a API continua a responder com o outro. Um PDB só faz
+  # sentido porque o Deployment declara replicas: 2; com uma réplica, este
+  # orçamento bloquearia qualquer drain.
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: internal-sre-agent
